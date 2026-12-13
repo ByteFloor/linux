@@ -37,3 +37,14 @@
 &dual_timer0 {
 	status = "okay";
 };
+
+&fmc {
+	status = "okay";
+
+	flash@0 {
+		compatible = "jedec,spi-nor";
+		reg = <0>;
+		label = "hi_sfc";
+		spi-max-frequency = <50000000>;
+	};
+};

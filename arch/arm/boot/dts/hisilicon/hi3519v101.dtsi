@@ -20,6 +20,20 @@
 	compatible = "hisilicon,hi3519v101";
 
 	soc {
+		fmc: spi@10000000 {
+			compatible = "hisilicon,hi3519v101-fmc",
+				     "hisilicon,hifmc100";
+			reg = <0x10000000 0x1000>, <0x14000000 0x1000000>;
+			reg-names = "control", "memory";
+			clocks = <&crg HI3519_FMC_CLK>;
+			assigned-clocks = <&crg HI3519_FMC_CLK>;
+			assigned-clock-rates = <24000000>;
+			resets = <&crg 0xc0 0>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
 		/* HiGMAC at 0x10050000 — the mainline driver
 		 * (drivers/net/ethernet/hisilicon/hisi_higmac.c) matches
 		 * "hisilicon,hi3519v101-gmac". MDIO bus is a child node;
@@ -34,6 +48,9 @@
 			compatible = "hisilicon,hi3519v101-gmac";
 			reg = <0x10050000 0x1000>;
 			interrupts = <GIC_SPI 25 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&crg HI3519_ETH_MAC_CLK>,
+				 <&crg HI3519_ETH_MACIF_CLK>;
+			clock-names = "higmac_clk", "macif_clk";
 			phy-mode = "rmii";
 			phy-handle = <&phy0>;
 
@@ -44,6 +61,18 @@
 					reg = <1>;
 				};
 			};
+		};
+
+		sysctrl: system-controller@12020000 {
+			compatible = "syscon";
+			reg = <0x12020000 0x1000>;
+		};
+
+		reboot {
+			compatible = "syscon-reboot";
+			regmap = <&sysctrl>;
+			offset = <0x04>;
+			mask = <0x1>;
 		};
 	};
 };
