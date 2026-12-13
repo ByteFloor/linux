@@ -15,6 +15,7 @@
  */
 
 #include <linux/clk.h>
+#include <linux/delay.h>
 #include <linux/etherdevice.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
@@ -126,10 +127,10 @@
 struct higmac_desc {
 	__le32 data_buff_addr;
 	__le32 ctl;	/* see HIGMAC_CTL_* below */
-	__le32 reserved[6];
+	__le32 reserved[2];
 };
 
-#define DESC_SIZE	sizeof(struct higmac_desc)	/* 32 bytes */
+#define DESC_SIZE	sizeof(struct higmac_desc)	/* 16 bytes */
 
 /* word1 / ctl layout (matches vendor higmac.h bitfield definition):
  *  bits [10:0]  buffer_len   (programmed by SW = MAX - 1)
@@ -165,6 +166,7 @@ struct higmac_ring {
 
 struct higmac_priv {
 	void __iomem *base;
+	void __iomem *crg_base;
 	struct device *dev;
 	struct net_device *ndev;
 	struct napi_struct napi;
@@ -380,8 +382,7 @@ static void higmac_rx_refill(struct higmac_priv *priv)
 		if (fq->skb[pos])
 			break;
 
-		skb = netdev_alloc_skb_ip_align(priv->ndev,
-						HIGMAC_RX_BUF_SIZE);
+		skb = netdev_alloc_skb(priv->ndev, HIGMAC_RX_BUF_SIZE);
 		if (!skb)
 			break;
 
@@ -445,7 +446,7 @@ static int higmac_rx_poll(struct higmac_priv *priv, int budget)
 		for (i = 0; i < HIGMAC_RING_LEN; i++) {
 			unsigned int slot = (fq->tail + i) & (HIGMAC_RING_LEN - 1);
 
-			if (fq->skb[slot] && fq->dma[slot] == buf_dma) {
+			if (fq->skb[slot] && (fq->dma[slot] & ~3) == (buf_dma & ~3)) {
 				skb = fq->skb[slot];
 				dma_unmap_single(priv->dev, fq->dma[slot],
 						 HIGMAC_RX_BUF_SIZE,
@@ -565,6 +566,19 @@ static netdev_tx_t higmac_xmit(struct sk_buff *skb, struct net_device *ndev)
 		return NETDEV_TX_BUSY;
 	}
 
+	if ((uintptr_t)skb->data & 3) {
+		struct sk_buff *aligned = alloc_skb(skb->len + 4, GFP_ATOMIC);
+		if (!aligned) {
+			dev_kfree_skb_any(skb);
+			ndev->stats.tx_dropped++;
+			return NETDEV_TX_OK;
+		}
+		aligned->dev = ndev;
+		skb_put_data(aligned, skb->data, skb->len);
+		dev_consume_skb_any(skb);
+		skb = aligned;
+	}
+
 	addr = dma_map_single(priv->dev, skb->data, skb->len, DMA_TO_DEVICE);
 	if (dma_mapping_error(priv->dev, addr)) {
 		dev_kfree_skb_any(skb);
@@ -579,7 +593,7 @@ static netdev_tx_t higmac_xmit(struct sk_buff *skb, struct net_device *ndev)
 	desc->data_buff_addr = cpu_to_le32(addr);
 	desc->ctl = cpu_to_le32(CTL_BUF_LEN(HIGMAC_RX_BUF_SIZE - 1) |
 				CTL_DATA_LEN(skb->len) |
-				CTL_FL(CTL_FL_FULL) |
+				CTL_FL((higmac_rd(priv, CRF_MIN_PACKET) >> 20) ? 0 : CTL_FL_FULL) |
 				CTL_DESCVID);
 	memset(desc->reserved, 0, sizeof(desc->reserved));
 
@@ -649,10 +663,10 @@ static void higmac_set_mac_hw(struct higmac_priv *priv, const u8 *mac)
 	higmac_wr(priv, STATION_ADDR_LOW, low);
 }
 
-/* Program one ring's base addr + depth via the latched REG_EN dance. */
+/* Program one ring's base addr + depth + zeroed HW ptr via REG_EN. */
 static void higmac_setup_ring(struct higmac_priv *priv,
 			      u32 reg_en, u32 reg_start, u32 reg_depth,
-			      dma_addr_t base)
+			      u32 reg_hw_ptr, dma_addr_t base)
 {
 	/* base */
 	higmac_wr(priv, reg_en, REG_EN_START_ADDR);
@@ -663,6 +677,11 @@ static void higmac_setup_ring(struct higmac_priv *priv,
 	higmac_wr(priv, reg_en, REG_EN_DEPTH);
 	higmac_wr(priv, reg_depth,
 		  HIGMAC_RING_LEN * (DESC_SIZE / sizeof(u32)));
+	higmac_wr(priv, reg_en, 0);
+
+	/* reset HW-owned ring pointer (RX_FQ_RD / RX_BQ_WR / TX_BQ_RD / TX_RQ_WR) */
+	higmac_wr(priv, reg_en, REG_EN_PTR);
+	higmac_wr(priv, reg_hw_ptr, 0);
 	higmac_wr(priv, reg_en, 0);
 }
 
@@ -679,8 +698,9 @@ static void higmac_hw_init(struct higmac_priv *priv)
 	 * here we set it because we don't want to drop in QEMU where
 	 * there are no CRC errors anyway; vendor sets it too).
 	 */
-	val = BIT_CRC_ERR_PASS;
+	val = 0x3b; /* accept unicast, multicast, broadcast; drop CRC errors */
 	higmac_wr(priv, REC_FILT_CONTROL, val);
+	higmac_wr(priv, 0x01b0, 1); /* CF_CRC_STRIP */
 
 	/* TX min packet length = ETH_HLEN */
 	val = higmac_rd(priv, CRF_MIN_PACKET);
@@ -703,33 +723,71 @@ static void higmac_hw_init(struct higmac_priv *priv)
 	higmac_wr(priv, RX_BQ_IN_TIMEOUT_TH, 0x10000);
 	higmac_wr(priv, TX_RQ_IN_TIMEOUT_TH, 0x18000);
 
-	/* program ring descriptor bases + depths */
+	/* program ring descriptor bases + depths + zeroed HW pointers */
 	higmac_setup_ring(priv, RX_FQ_REG_EN,
-			  RX_FQ_START_ADDR, RX_FQ_DEPTH,
+			  RX_FQ_START_ADDR, RX_FQ_DEPTH, RX_FQ_RD_ADDR,
 			  priv->rx_fq.desc_dma);
 	higmac_setup_ring(priv, RX_BQ_REG_EN,
-			  RX_BQ_START_ADDR, RX_BQ_DEPTH,
+			  RX_BQ_START_ADDR, RX_BQ_DEPTH, RX_BQ_WR_ADDR,
 			  priv->rx_bq.desc_dma);
 	higmac_setup_ring(priv, TX_BQ_REG_EN,
-			  TX_BQ_START_ADDR, TX_BQ_DEPTH,
+			  TX_BQ_START_ADDR, TX_BQ_DEPTH, TX_BQ_RD_ADDR,
 			  priv->tx_bq.desc_dma);
 	higmac_setup_ring(priv, TX_RQ_REG_EN,
-			  TX_RQ_START_ADDR, TX_RQ_DEPTH,
+			  TX_RQ_START_ADDR, TX_RQ_DEPTH, TX_RQ_WR_ADDR,
 			  priv->tx_rq.desc_dma);
+	higmac_wr(priv, RX_FQ_WR_ADDR, 0);
+	higmac_wr(priv, RX_BQ_RD_ADDR, 0);
+	higmac_wr(priv, TX_BQ_WR_ADDR, 0);
+	higmac_wr(priv, TX_RQ_RD_ADDR, 0);
+}
+
+static void higmac_set_macif(struct higmac_priv *priv, u32 macif_mode, u32 speed_val)
+{
+	u32 v, port_en;
+
+	port_en = higmac_rd(priv, PORT_EN);
+	if (port_en)
+		higmac_wr(priv, PORT_EN, 0);
+
+	higmac_wr(priv, MODE_CHANGE_EN, BIT_MODE_CHANGE_EN);
+	higmac_wr(priv, PORT_MODE, speed_val);
+	higmac_wr(priv, MODE_CHANGE_EN, 0);
+
+	if (priv->crg_base) {
+		v = readl(priv->crg_base + 0x00cc);
+		v |= BIT(1) | BIT(3) | BIT(2);
+		writel(v, priv->crg_base + 0x00cc);
+		udelay(20);
+
+		writel(macif_mode, priv->crg_base + 0x00ec);
+
+		v &= ~BIT(2);
+		writel(v, priv->crg_base + 0x00cc);
+		udelay(20);
+	}
+
+	if (port_en)
+		higmac_wr(priv, PORT_EN, port_en);
 }
 
 static void higmac_reset(struct higmac_priv *priv)
 {
-	if (priv->port_rst) {
-		reset_control_assert(priv->port_rst);
-		usleep_range(50, 100);
-		reset_control_deassert(priv->port_rst);
+	u32 v;
+
+	if (priv->crg_base) {
+		v = readl(priv->crg_base + 0x00cc);
+		v |= BIT(1) | BIT(3) | BIT(0) | BIT(2);
+		writel(v, priv->crg_base + 0x00cc);
+		udelay(100);
+
+		writel(0x9f, priv->crg_base + 0x00ec);
+
+		v &= ~(BIT(0) | BIT(2));
+		writel(v, priv->crg_base + 0x00cc);
+		udelay(20);
 	}
-	if (priv->macif_rst) {
-		reset_control_assert(priv->macif_rst);
-		usleep_range(50, 100);
-		reset_control_deassert(priv->macif_rst);
-	}
+	higmac_wr(priv, 0x3004, 0x0e);
 }
 
 /* ── netdev_ops ─────────────────────────────────────────────────────── */
@@ -751,6 +809,9 @@ static int higmac_open(struct net_device *ndev)
 	higmac_rx_refill(priv);
 
 	napi_enable(&priv->napi);
+
+	/* clear any prior STOP_CMD from ndo_stop before enabling port */
+	higmac_wr(priv, STOP_CMD, 0);
 
 	/* enable descriptor engines (bit pattern from vendor) */
 	higmac_wr(priv, DESC_WR_RD_ENA, 0xF);
@@ -840,17 +901,37 @@ static void higmac_adjust_link(struct net_device *ndev)
 {
 	struct higmac_priv *priv = netdev_priv(ndev);
 	struct phy_device *phy = ndev->phydev;
-	int status = 0;
+	u32 speed_val;
+	int status;
 
 	if (!phy)
 		return;
-	if (phy->link)
-		status |= BIT(0);
 
-	if (status != priv->link_status) {
-		priv->link_status = status;
-		phy_print_status(phy);
+	status = phy->link ? ((phy->speed << 2) | (phy->duplex << 1) | BIT(0)) : 0;
+	if (status == priv->link_status)
+		return;
+
+	if (phy->link) {
+		u32 macif_mode;
+
+		if (phy->speed == SPEED_1000) {
+			speed_val = 0x02;
+			macif_mode = 0x3c;
+		} else if (phy->speed == SPEED_100) {
+			speed_val = 0x01;
+			macif_mode = (phy->duplex == DUPLEX_FULL) ? 0x9f : 0x8f;
+		} else {
+			speed_val = 0x00;
+			macif_mode = (phy->duplex == DUPLEX_FULL) ? 0x9d : 0x8d;
+		}
+
+		higmac_set_macif(priv, macif_mode, speed_val);
+		higmac_wr(priv, MAC_DUPLEX_HALF_CTRL,
+			  phy->duplex == DUPLEX_FULL ? 1 : 0);
 	}
+
+	priv->link_status = status;
+	phy_print_status(phy);
 }
 
 /* ── Probe / remove ─────────────────────────────────────────────────── */
@@ -878,6 +959,8 @@ static int higmac_probe(struct platform_device *pdev)
 	priv->base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(priv->base))
 		return PTR_ERR(priv->base);
+
+	priv->crg_base = devm_ioremap(dev, 0x12010000, 0x100);
 
 	priv->mac_clk = devm_clk_get_optional_enabled(dev, "higmac_clk");
 	if (IS_ERR(priv->mac_clk))
